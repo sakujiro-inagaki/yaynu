@@ -1,0 +1,251 @@
+module Test;
+
+import Minilib.App.Clap;
+
+import Yaynu.Cli;
+import Yaynu.Env;
+
+// --- Test helpers for env-var manipulation ---
+
+// Set `name=value` in the process environment (overwriting any prior value).
+// Wrapper around POSIX `setenv(name, value, 1)`.
+_setenv : String -> String -> IO ();
+_setenv = |name, value| (
+    let _r = *name.borrow_c_str_io(|pname|
+        value.borrow_c_str_io(|pval|
+            FFI_CALL_IO[I32 setenv(Ptr, Ptr, I32), pname, pval, 1_I32]
+        )
+    );
+    pure()
+);
+
+// Remove `name` from the process environment. Wrapper around POSIX `unsetenv`.
+_unsetenv : String -> IO ();
+_unsetenv = |name| (
+    let _r = *name.borrow_c_str_io(|pname|
+        FFI_CALL_IO[I32 unsetenv(Ptr), pname]
+    );
+    pure()
+);
+
+// --- Env tests ---
+
+// Name is deliberately unusual so we don't clash with a real var.
+_test_var : String;
+_test_var = "YAYNU_ENV_TEST_VAR_DO_NOT_SET";
+
+test_env_get_none_for_unset : IO ();
+test_env_get_none_for_unset = (
+    _unsetenv(_test_var);;
+    let v = *Env::get(_test_var);
+    assert_eq(|_| "Env::get returns None for unset", v.is_none, true)
+);
+
+test_env_get_some_empty : IO ();
+test_env_get_some_empty = (
+    _setenv(_test_var, "");;
+    let v = *Env::get(_test_var);
+    assert_eq(|_| "Env::get returns Some \"\" for set-empty", v, Option::some(""));;
+    _unsetenv(_test_var)
+);
+
+test_env_get_some_value : IO ();
+test_env_get_some_value = (
+    _setenv(_test_var, "hello");;
+    let v = *Env::get(_test_var);
+    assert_eq(|_| "Env::get returns Some value for normal", v, Option::some("hello"));;
+    _unsetenv(_test_var)
+);
+
+test_env_get_required_raises_for_unset : IO ();
+test_env_get_required_raises_for_unset = (
+    _unsetenv(_test_var);;
+    let r = *Env::get_required(_test_var).to_result;
+    let is_expected_err = match r {
+        err(msg) => msg.find("environment variable is not set", 0).is_some,
+        ok(_) => false
+    };
+    assert_eq(|_| "get_required raises for unset", is_expected_err, true)
+);
+
+test_env_get_required_ok_for_set_empty : IO ();
+test_env_get_required_ok_for_set_empty = (
+    _setenv(_test_var, "");;
+    let r = *Env::get_required(_test_var).to_result;
+    let ok_and_empty = match r {
+        ok(s) => s == "",
+        err(_) => false
+    };
+    assert_eq(|_| "get_required returns Ok \"\" for set-empty", ok_and_empty, true);;
+    _unsetenv(_test_var)
+);
+
+// --- Cli tests ---
+
+// `Cli::parse` reads `$YAYNU_MODEL`. Tests must unset it before running
+// anything that relies on the default-model fallback.
+_ymodel : String;
+_ymodel = "YAYNU_MODEL";
+
+// Invoke the full `parse` pipeline and return its error string, if any.
+// Used by tests that expect a parse failure (missing arg, unknown flag,
+// non-integer max-tokens, help/version).
+_parse_err : Array String -> IO (Option String);
+_parse_err = |args| (
+    let r = *Cli::parse(args).to_result;
+    match r {
+        ok(_) => pure $ Option::none(),
+        err(m) => pure $ Option::some(m)
+    }
+);
+
+// Same, but via the non-IO `get_matches_from` (skips env lookup). Lets
+// us assert directly on Clap's error text without the `parse` wrapper.
+_matches_err : Array String -> Option String;
+_matches_err = |args| (
+    match Cli::build_app.get_matches_from(args) {
+        ok(_) => Option::none(),
+        err(m) => Option::some(m)
+    }
+);
+
+// Invoke the full `parse` pipeline expecting success; panic with the
+// error message if it failed (signals a test bug).
+_parse_ok : Array String -> IO CliOptions;
+_parse_ok = |args| (
+    let r = *Cli::parse(args).to_result;
+    match r {
+        ok(o) => pure $ o,
+        err(m) => (
+            eprintln("parse failed unexpectedly: " + m);;
+            undefined("_parse_ok fail")
+        )
+    }
+);
+
+test_cli_prompt_default_model : IO ();
+test_cli_prompt_default_model = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "hello"]);
+    assert_eq(|_| "prompt", o.@prompt, Option::some("hello"));;
+    assert_eq(|_| "stream default true", o.@stream, true);;
+    assert_eq(|_| "model default", o.@model, "claude-haiku-4-5")
+);
+
+test_cli_no_stream : IO ();
+test_cli_no_stream = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "--no-stream", "hello"]);
+    assert_eq(|_| "stream false", o.@stream, false)
+);
+
+test_cli_model_long : IO ();
+test_cli_model_long = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "--model", "claude-opus-4-7", "hello"]);
+    assert_eq(|_| "model long flag", o.@model, "claude-opus-4-7")
+);
+
+test_cli_model_short : IO ();
+test_cli_model_short = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "-m", "claude-opus-4-7", "hello"]);
+    assert_eq(|_| "model short flag", o.@model, "claude-opus-4-7")
+);
+
+test_cli_model_env_fallback : IO ();
+test_cli_model_env_fallback = (
+    _setenv(_ymodel, "claude-sonnet-4-6");;
+    let o = *_parse_ok(["yaynu", "hello"]);
+    assert_eq(|_| "model from env", o.@model, "claude-sonnet-4-6");;
+    _unsetenv(_ymodel)
+);
+
+test_cli_model_flag_beats_env : IO ();
+test_cli_model_flag_beats_env = (
+    _setenv(_ymodel, "claude-sonnet-4-6");;
+    let o = *_parse_ok(["yaynu", "--model", "claude-opus-4-7", "hello"]);
+    assert_eq(|_| "flag beats env", o.@model, "claude-opus-4-7");;
+    _unsetenv(_ymodel)
+);
+
+test_cli_max_tokens : IO ();
+test_cli_max_tokens = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "--max-tokens", "1024", "hello"]);
+    assert_eq(|_| "max_tokens 1024", o.@max_tokens, 1024)
+);
+
+test_cli_system : IO ();
+test_cli_system = (
+    _unsetenv(_ymodel);;
+    let o = *_parse_ok(["yaynu", "--system", "Be brief.", "hello"]);
+    assert_eq(|_| "system", o.@system, Option::some("Be brief."))
+);
+
+test_cli_max_tokens_invalid : IO ();
+test_cli_max_tokens_invalid = (
+    _unsetenv(_ymodel);;
+    let err = *_parse_err(["yaynu", "--max-tokens", "twelve", "hello"]);
+    let is_max_tokens_err = err.map(|m|
+        m.find(Cli::max_tokens_parse_error_prefix, 0).is_some
+    ).as_some_or(false);
+    assert_eq(|_| "non-integer max-tokens -> err", is_max_tokens_err, true)
+);
+
+test_cli_missing_prompt : IO ();
+test_cli_missing_prompt = (
+    let err = _matches_err(["yaynu"]);
+    let mentions_prompt = err.map(|m|
+        m.find("PROMPT", 0).is_some
+    ).as_some_or(false);
+    assert_eq(|_| "missing PROMPT mentioned in error", mentions_prompt, true)
+);
+
+test_cli_unknown_flag : IO ();
+test_cli_unknown_flag = (
+    let err = _matches_err(["yaynu", "--unknown-flag", "hello"]);
+    let mentions_flag = err.map(|m|
+        m.find("--unknown-flag", 0).is_some
+    ).as_some_or(false);
+    assert_eq(|_| "--unknown-flag mentioned in error", mentions_flag, true)
+);
+
+test_cli_help_and_version : IO ();
+test_cli_help_and_version = (
+    // --help and --version both produce `Err` whose payload is rendered
+    // help/version text. The detection heuristic in `Main.fix` keys on
+    // the "yaynu " prefix (from the {name-version} template line).
+    let help_err = _matches_err(["yaynu", "--help"]);
+    let version_err = _matches_err(["yaynu", "--version"]);
+    let help_starts_with_name = help_err.map(|m|
+        m.starts_with("yaynu ")
+    ).as_some_or(false);
+    let version_starts_with_name = version_err.map(|m|
+        m.starts_with("yaynu 0.1.0")
+    ).as_some_or(false);
+    assert_eq(|_| "help payload starts with 'yaynu '", help_starts_with_name, true);;
+    assert_eq(|_| "version payload starts with 'yaynu 0.1.0'", version_starts_with_name, true)
+);
+
+test : IO ();
+test = (
+    test_env_get_none_for_unset;;
+    test_env_get_some_empty;;
+    test_env_get_some_value;;
+    test_env_get_required_raises_for_unset;;
+    test_env_get_required_ok_for_set_empty;;
+    test_cli_prompt_default_model;;
+    test_cli_no_stream;;
+    test_cli_model_long;;
+    test_cli_model_short;;
+    test_cli_model_env_fallback;;
+    test_cli_model_flag_beats_env;;
+    test_cli_max_tokens;;
+    test_cli_system;;
+    test_cli_max_tokens_invalid;;
+    test_cli_missing_prompt;;
+    test_cli_unknown_flag;;
+    test_cli_help_and_version;;
+    println("tests passed")
+);

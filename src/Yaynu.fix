@@ -1,0 +1,5 @@
+module Yaynu;
+
+// Package marker — module body is built up by Yaynu.Cli, Yaynu.Env, Yaynu.Run.
+_placeholder : ();
+_placeholder = ();

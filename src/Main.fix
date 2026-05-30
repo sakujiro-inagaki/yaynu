@@ -1,0 +1,78 @@
+module Main;
+
+import Yaynu.Cli;
+import Yaynu.Run;
+
+// Detect whether a Clap-thrown message is the rendered help or version
+// text (success path, stdout, exit 0) rather than a parse error (stderr,
+// exit 2). `Command::new("yaynu")` propagates `"yaynu"` as the display
+// name, so both the help template's `{name-version}` line and the
+// version template produce strings starting with `"yaynu "`. Real parse
+// errors from `Minilib.App.Clap` start with `"The following required"`,
+// `"Found argument"`, or `"The argument"`.
+//
+// Locked to `minilib-app` 0.7.2 behavior (see task 4.10 findings).
+_is_help_or_version_text : String -> Bool;
+_is_help_or_version_text = |msg| msg.starts_with("yaynu ");
+
+main : IO ();
+main = (
+    let args = *IO::get_args;
+    // Parse stage: success → proceed; error → distinguish help/version
+    // (exit 0) from real user errors (exit 2).
+    let parse_r = *Cli::parse(args).to_result;
+    let cli = *(match parse_r {
+        ok(c) => pure $ c,
+        err(msg) => (
+            if _is_help_or_version_text(msg) {
+                print(msg);;
+                IO::exit(0)
+            };
+            eprintln(Main::_format_user_error(msg));;
+            IO::exit(2)
+        )
+    });
+    // Run stage: any IOFail thrown by `Yaynu.Run` already carries the
+    // user-visible `error: …` prefix; print to stderr and exit 1 (API/
+    // runtime). Missing-key and missing-prompt live in exit-code 2
+    // because they are user-config errors, not wire errors — the
+    // missing-prompt path is caught above, and the missing-key path is
+    // routed here too by detecting its known prefix.
+    let run_r = *Run::run(cli).to_result;
+    match run_r {
+        ok(_) => pure $ (),
+        err(msg) => (
+            if msg.find("environment variable is not set", 0).is_some {
+                eprintln("error: " + msg);;
+                IO::exit(2)
+            };
+            eprintln(msg);;
+            IO::exit(1)
+        )
+    }
+);
+
+// Translate Clap's raw parse-error messages into the `error: …` shape
+// the `cli` spec asserts on. Missing-required-arg becomes the more
+// specific "missing prompt argument" for our single-positional case.
+_format_user_error : String -> String;
+_format_user_error = |msg| (
+    if msg.starts_with(Cli::max_tokens_parse_error_prefix) {
+        "error: " + msg
+    };
+    if msg.starts_with("The following required arguments were not provided") {
+        if msg.find("<PROMPT>", 0).is_some {
+            "error: missing prompt argument"
+        };
+        "error: " + msg
+    };
+    if msg.starts_with("Found argument") {
+        "error: " + msg
+    };
+    if msg.starts_with("The argument") {
+        "error: " + msg
+    };
+    // Fall-through: surface Clap's message verbatim so unhandled shapes
+    // remain visible during Phase 1.
+    "error: " + msg
+);

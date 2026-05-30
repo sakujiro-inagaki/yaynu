@@ -1,0 +1,156 @@
+module Yaynu.Run;
+
+import Yaynu.Llm.Content;
+import Yaynu.Llm.Conversation;
+import Yaynu.Llm.Error;
+import Yaynu.Llm.Provider;
+import Yaynu.Llm.Request;
+import Yaynu.Llm.Response;
+import Yaynu.Llm.Stream;
+
+import Yaynu.LlmAnthropic.Provider;
+
+import Yaynu.Cli;
+import Yaynu.Env;
+
+namespace Run {
+    // Translate an `IOFail` message thrown by `Anthropic::send` /
+    // `stream_send` (which always carries `LlmError::to_string`) into the
+    // user-visible stderr format defined by the `llm-chat` spec.
+    //
+    // Recognised prefixes (from `LlmError::to_string`):
+    //   "authentication: "   → "error: authentication failed: ..."
+    //   "network: "          → "error: network error: ..."
+    //   "rate_limited: "     → "error: rate limited[ (retry after Ns)]: ..."
+    //   anything else        → "error: " + raw message (timeout, server, other, …)
+    _translate_error : String -> String;
+    _translate_error = |msg| (
+        if msg.starts_with("authentication: ") {
+            "error: authentication failed: " + msg.get_sub("authentication: ".get_size, msg.get_size)
+        };
+        if msg.starts_with("network: ") {
+            "error: network error: " + msg.get_sub("network: ".get_size, msg.get_size)
+        };
+        if msg.starts_with("rate_limited: ") {
+            let rest = msg.get_sub("rate_limited: ".get_size, msg.get_size);
+            match Run::_extract_retry_after(rest) {
+                some((body, secs)) => "error: rate limited (retry after " + secs + "s): " + body,
+                none() => "error: rate limited: " + rest
+            }
+        };
+        "error: " + msg
+    );
+
+    // Pull " (retry after Nms)" off the end of `rate_limited`'s message.
+    // Returns `Some (body, seconds_as_string)` when the suffix is present
+    // and well-formed, else `None`. Seconds are floored integer division.
+    _extract_retry_after : String -> Option (String, String);
+    _extract_retry_after = |s| (
+        let marker = " (retry after ";
+        let end_marker = "ms)";
+        let i = *s.find(marker, 0);
+        let rest_start = i + marker.get_size;
+        let j = *s.find(end_marker, rest_start);
+        if j + end_marker.get_size != s.get_size {
+            Option::none()
+        };
+        let ms_str = s.get_sub(rest_start, j);
+        let ms : I64 = *(match (ms_str.from_string : Result ErrMsg I64) {
+            ok(n) => Option::some(n),
+            err(_) => Option::none()
+        });
+        let secs = ms / 1000;
+        Option::some((s.get_sub(0, i), secs.to_string))
+    );
+
+    // Build the Conversation for this single-shot call: optional system
+    // prompt + the single required user message.
+    _make_conversation : CliOptions -> Conversation;
+    _make_conversation = |cli| (
+        let conv = Conversation::empty;
+        let conv = match cli.@system {
+            some(s) => conv.with_system(s),
+            none() => conv
+        };
+        conv.add_user_text(cli.@prompt.as_some)
+    );
+
+    // Construct the LlmRequest that mirrors the CLI options exactly.
+    _make_request : CliOptions -> LlmRequest;
+    _make_request = |cli| (
+        LlmRequest::make(cli.@model, Run::_make_conversation(cli), cli.@max_tokens)
+        .with_stream(cli.@stream)
+    );
+
+    // Non-streaming path. Concatenate every `text(s)` content block and
+    // emit them as a single line. Non-text blocks are ignored in Phase 1.
+    _run_buffered : LlmRequest -> AnthropicProvider -> IOFail ();
+    _run_buffered = |req, p| (
+        let r = *p.send(req).to_result.lift;
+        let resp = *(match r {
+            ok((resp, _p)) => pure $ resp,
+            err(msg) => throw $ Run::_translate_error(msg)
+        });
+        let text = resp.@content.to_iter.fold("", |part, acc|
+            match part {
+                text(s) => acc + s,
+                _ => acc
+            }
+        );
+        println(text).lift
+    );
+
+    // Streaming path. Emit `text_delta`s as they arrive with a flush after
+    // each so terminal users see incremental output. `message_stop` ends
+    // the loop with a trailing newline; `error(s)` aborts with the
+    // translated message; other variants (`ping`, `message_start`,
+    // `content_block_start/stop`, `tool_use_input_delta`) are ignored.
+    _run_streaming : LlmRequest -> AnthropicProvider -> IOFail ();
+    _run_streaming = |req, p| (
+        let r = *p.stream_send(req).to_result.lift;
+        let iter = *(match r {
+            ok((iter, _p)) => pure $ iter,
+            err(msg) => throw $ Run::_translate_error(msg)
+        });
+        loop_m(iter, |iter|
+            match iter.advance {
+                none() => break_m $ (),
+                some((iter_next, ev_io)) => (
+                    let ev_r = *ev_io.to_result.lift;
+                    let ev = *(match ev_r {
+                        ok(ev) => pure $ ev,
+                        err(msg) => throw $ Run::_translate_error(msg)
+                    });
+                    match ev {
+                        text_delta(s) => (
+                            print(s).lift;;
+                            let _ = *IO::stdout.IO::flush.lift;
+                            continue_m $ iter_next
+                        ),
+                        message_stop(_) => (
+                            println("").lift;;
+                            break_m $ ()
+                        ),
+                        error(s) => throw $ Run::_translate_error("other: " + s),
+                        _ => continue_m $ iter_next
+                    }
+                )
+            }
+        )
+    );
+
+    // Entry point: read the API key, build a provider, dispatch to the
+    // streaming or buffered branch. `Main.fix` wraps the returned IOFail
+    // and maps its message to the appropriate stderr line + exit code.
+    run : CliOptions -> IOFail ();
+    run = |cli| (
+        let api_key = *Env::get_required("ANTHROPIC_API_KEY");
+        let provider = AnthropicProvider::make(api_key);
+        let req = Run::_make_request(cli);
+        if cli.@stream {
+            Run::_run_streaming(req, provider)
+        } else {
+            Run::_run_buffered(req, provider)
+        }
+    );
+}

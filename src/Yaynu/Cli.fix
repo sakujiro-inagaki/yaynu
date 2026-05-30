@@ -1,0 +1,121 @@
+module Yaynu.Cli;
+
+import Minilib.App.Clap;
+
+import Yaynu.Env;
+
+// Fully-resolved CLI configuration consumed by `Yaynu.Run`.
+//
+// `model` is the resolved model name after applying the precedence chain
+// `--model` > `$YAYNU_MODEL` > `"claude-haiku-4-5"`. `Yaynu.Run` MUST NOT
+// need to reach back into the environment for any of these fields.
+type CliOptions = box struct {
+    prompt : Option String,
+    model : String,
+    max_tokens : I64,
+    system : Option String,
+    stream : Bool
+};
+
+namespace CliOptions {
+    // A default `CliOptions` — useful as a test starting point.
+    empty : CliOptions;
+    empty = CliOptions {
+        prompt : Option::none(),
+        model : "",
+        max_tokens : 4096,
+        system : Option::none(),
+        stream : true
+    };
+}
+
+namespace Cli {
+    // Hardcoded default model when neither `--model` nor `$YAYNU_MODEL` is set.
+    default_model : String;
+    default_model = "claude-haiku-4-5";
+
+    // Prefix used by `options_of` when `--max-tokens` fails to parse.
+    // `Main.fix` pattern-matches this prefix to decide the exit code.
+    max_tokens_parse_error_prefix : String;
+    max_tokens_parse_error_prefix = "max-tokens: invalid integer";
+
+    // Build the Clap `Command` for the `yaynu` binary.
+    //
+    // The positional `PROMPT` is required. `--model` / `-m` has no default
+    // because env-variable fallback is applied in `parse`, not by Clap.
+    // `--stream` is a boolean flag whose `default_value("true")` gives us
+    // streaming-by-default; Clap auto-generates the `--no-stream` negation.
+    build_app : Command;
+    build_app = (
+        Command::new("yaynu")
+        .version("0.1.0")
+        .about("Single-shot Anthropic CLI.")
+        .arg(Arg::new("PROMPT")
+            .help("Prompt to send to the model")
+            .takes_value.required)
+        .arg(Arg::new("model")
+            .short('m').long("model")
+            .help("Model name (overrides $YAYNU_MODEL and the built-in default)")
+            .takes_value.value_name("MODEL"))
+        .arg(Arg::new("max_tokens")
+            .long("max-tokens")
+            .help("Maximum tokens in the response")
+            .takes_value.value_name("N")
+            .default_value("4096"))
+        .arg(Arg::new("system")
+            .long("system")
+            .help("System prompt")
+            .takes_value.value_name("TEXT"))
+        .arg(Arg::new("stream")
+            .long("stream")
+            .help("Stream output (default); use --no-stream to buffer")
+            .default_value("true"))
+    );
+
+    // Pure translation from `ArgMatches` to `CliOptions`.
+    //
+    // Does NOT consult the environment; `model` is left as whatever `--model`
+    // supplied (or `""` when absent). `parse` resolves the final model value.
+    options_of : ArgMatches -> Result ErrMsg CliOptions;
+    options_of = |m| (
+        let prompt = m.get_one("PROMPT");
+        let model_cli = m.get_one("model").as_some_or("");
+        let system = m.get_one("system");
+        let stream = m.get_flag("stream");
+        let mt_str = m.get_one("max_tokens").as_some_or("4096");
+        let max_tokens : I64 = *(match (mt_str.from_string : Result ErrMsg I64) {
+            ok(n) => ok $ n,
+            err(_) => err $ Cli::max_tokens_parse_error_prefix + " '" + mt_str + "'"
+        });
+        ok $ CliOptions {
+            prompt : prompt,
+            model : model_cli,
+            max_tokens : max_tokens,
+            system : system,
+            stream : stream
+        }
+    );
+
+    // Full parse pipeline: Clap → `CliOptions` → env fallback for `model`.
+    //
+    // The error string surfaced to `Main.fix` is either:
+    // - Clap's help/version render (starts with "yaynu " — success path),
+    // - Clap's missing-arg / unknown-flag message (user error path), or
+    // - `max_tokens_parse_error_prefix "…"` from `options_of`.
+    parse : Array String -> IOFail CliOptions;
+    parse = |args| (
+        let matches = *Cli::build_app.get_matches_from(args).from_result;
+        let opts = *Cli::options_of(matches).from_result;
+        // --model > $YAYNU_MODEL > default. options_of left `model` empty
+        // when `--model` was absent; look at `matches` directly to know.
+        let cli_model = matches.get_one("model");
+        let model = *(match cli_model {
+            some(v) => pure $ v,
+            none() => (
+                let env_v = *Env::get("YAYNU_MODEL").lift;
+                pure $ env_v.as_some_or(Cli::default_model)
+            )
+        });
+        pure $ opts.set_model(model)
+    );
+}

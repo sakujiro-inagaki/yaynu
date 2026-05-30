@@ -1,0 +1,30 @@
+[general]
+name = "yaynu"
+version = "0.1.0"
+fix_version = "1.3.0"
+description = "Phase 1: single-shot Anthropic CLI — proves the llm-fix + llm-anthropic-fix stack end-to-end."
+license = "MIT"
+
+[build]
+files = [
+    "src/Main.fix",
+    "src/Yaynu.fix",
+    "src/Yaynu/Cli.fix",
+    "src/Yaynu/Env.fix",
+    "src/Yaynu/Run.fix",
+]
+
+[build.test]
+files = [
+    "tests/YaynuTest.fix",
+]
+
+[[dependencies]]
+name = "llm-anthropic"
+version = "0.2.0"
+git = { url = "https://github.com/sakujiro-inagaki/llm-anthropic-fix.git" }
+
+[[dependencies]]
+name = "minilib-app"
+version = "0.7.3"
+git = { url = "https://github.com/pt9999/fixlang-minilib-app.git" }
